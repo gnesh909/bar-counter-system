@@ -560,16 +560,20 @@ const backupName = ext => "bar-backup-" + dayId(new Date()) + "-" + pad(new Date
 /* Opens the phone's share menu so the backup can go straight to Dropbox, Google Drive, OneDrive, WhatsApp… */
 async function shareBackup() {
   const body = backupJSON();
-  let file = new File([body], backupName(".json"), {type: "application/json"});
-  /* Some phones only share text files: the same backup saved as .txt still restores normally. */
-  if (navigator.canShare && !navigator.canShare({files: [file]})) file = new File([body], backupName(".txt"), {type: "text/plain"});
+  /* Android Chrome refuses to share .json files ("Permission denied"), so the backup is shared as .txt.
+     It is the same backup and Restore from backup accepts it. */
+  const file = new File([body], backupName(".txt"), {type: "text/plain"});
   if (!navigator.canShare || !navigator.canShare({files: [file]})) { toast("This browser can't share files. Use Download backup, then move the file to your cloud app."); return; }
   try {
     await navigator.share({files: [file], title: (S.settings.name || "Bar") + " backup"});
     try { localStorage.setItem(KEY + "lastBackup", String(Date.now())); } catch (_) {}
     toast("Backup sent. Check it arrived in your cloud folder.");
     renderModal();
-  } catch (e) { if (e && e.name !== "AbortError") toast("Couldn't share the backup: " + (e.message || e)); }
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    backupData(); renderModal();
+    toast("This phone wouldn't share the file, so it was downloaded instead. Open it from Downloads and share it to your cloud app.");
+  }
 }
 function backupData() {
   const blob = new Blob([backupJSON()], {type: "application/json"});
