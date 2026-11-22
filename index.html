@@ -555,12 +555,27 @@ function setSync() {
 }
 
 /* ---------- backup and restore ---------- */
+const backupJSON = () => JSON.stringify({app: "bar-counter-system", version: 1, saved: new Date().toISOString(), menu: S.menu, tabs: S.tabs, settings: S.settings, days: S.days});
+const backupName = ext => "bar-backup-" + dayId(new Date()) + "-" + pad(new Date().getHours()) + pad(new Date().getMinutes()) + ext;
+/* Opens the phone's share menu so the backup can go straight to Dropbox, Google Drive, OneDrive, WhatsApp… */
+async function shareBackup() {
+  const body = backupJSON();
+  let file = new File([body], backupName(".json"), {type: "application/json"});
+  /* Some phones only share text files: the same backup saved as .txt still restores normally. */
+  if (navigator.canShare && !navigator.canShare({files: [file]})) file = new File([body], backupName(".txt"), {type: "text/plain"});
+  if (!navigator.canShare || !navigator.canShare({files: [file]})) { toast("This browser can't share files. Use Download backup, then move the file to your cloud app."); return; }
+  try {
+    await navigator.share({files: [file], title: (S.settings.name || "Bar") + " backup"});
+    try { localStorage.setItem(KEY + "lastBackup", String(Date.now())); } catch (_) {}
+    toast("Backup sent. Check it arrived in your cloud folder.");
+    renderModal();
+  } catch (e) { if (e && e.name !== "AbortError") toast("Couldn't share the backup: " + (e.message || e)); }
+}
 function backupData() {
-  const data = {app: "bar-counter-system", version: 1, saved: new Date().toISOString(), menu: S.menu, tabs: S.tabs, settings: S.settings, days: S.days};
-  const blob = new Blob([JSON.stringify(data)], {type: "application/json"});
+  const blob = new Blob([backupJSON()], {type: "application/json"});
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "bar-backup-" + dayId(new Date()) + "-" + pad(new Date().getHours()) + pad(new Date().getMinutes()) + ".json";
+  a.download = backupName(".json");
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   try { localStorage.setItem(KEY + "lastBackup", String(Date.now())); } catch (_) {}
@@ -1534,9 +1549,9 @@ function renderModal() {
       <p class="hint">A full backup is saved every time the day is closed. Backups can't be changed or deleted.</p>
       ${ui.backups == null ? `<p class="hint">Loading…</p>` : ui.backups.length ? ui.backups.slice(0, 15).map(f => `<div class="selrow"><span>${esc(f.name.split("_")[0])} <small>${esc(new Date(f.created_at).toLocaleString("en-MY"))} · ${Math.max(1, Math.round((f.metadata && f.metadata.size || 0) / 1024))} KB</small></span><button class="ghost" data-a="backup-open" data-id="${esc(f.name)}">Download</button></div>`).join("") : `<p class="hint">No cloud backups yet. The first one is saved when the day is closed.</p>`}` : ""}
       <h3 style="font-size:18px;margin-top:18px">Backup</h3>
-      <p class="hint">Your data is stored online and on each device. A backup file is still a good extra copy: download one now and then and keep it somewhere safe. This device holds the last ${KEEP_DAYS} days of sales, so that is what the backup includes. ${(() => { let t = 0; try { t = +localStorage.getItem(KEY + "lastBackup") || 0; } catch (_) {} return t ? "Last backup: " + new Date(t).toLocaleString() + "." : "No backup made yet."; })()}</p>
-      <div class="acts"><button class="primary" style="flex:none" data-a="backup">Download backup</button>
-        ${isAdmin() ? `<label class="ghost" for="f-restore" style="display:inline-flex;align-items:center">Restore from backup<input id="f-restore" type="file" accept=".json,application/json" hidden></label>` : ""}</div>
+      <p class="hint">Your data is stored online and on each device. A backup file is still a good extra copy: now and then, download one or tap Save to cloud to send it to Dropbox, Google Drive or another cloud app on this phone. This device holds the last ${KEEP_DAYS} days of sales, so that is what the backup includes. ${(() => { let t = 0; try { t = +localStorage.getItem(KEY + "lastBackup") || 0; } catch (_) {} return t ? "Last backup: " + new Date(t).toLocaleString() + "." : "No backup made yet."; })()}</p>
+      <div class="acts"><button class="primary" style="flex:none" data-a="backup">Download backup</button><button class="ghost" style="flex:none" data-a="backup-share">Save to cloud (Dropbox, Drive…)</button>
+        ${isAdmin() ? `<label class="ghost" for="f-restore" style="display:inline-flex;align-items:center">Restore from backup<input id="f-restore" type="file" accept=".json,.txt,application/json,text/plain" hidden></label>` : ""}</div>
       ${isAdmin() ? `<h3 style="font-size:18px;margin-top:18px">Test data</h3>
       ${mockCount() ? `<p class="hint">Test data is loaded (${mockCount()} records). Removing it deletes only the test items, test customers and test bills. Your own menu and sales stay.</p>
         <div class="acts"><button class="danger" data-a="mock-del">Remove test data</button></div>`
@@ -1677,6 +1692,7 @@ document.addEventListener("click", e => {
       return;
     }
     case "backup": backupData(); return renderModal();
+    case "backup-share": shareBackup(); return;
     case "signout": signOut(); return;
     case "mock-add": if (!ui.ready) return; loadMockData(); modal(null); toast("Test data loaded. Remove it any time from Setup."); break;
     case "mock-del": removeMockData(); modal(null); toast("Test data removed"); break;
