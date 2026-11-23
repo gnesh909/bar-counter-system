@@ -115,6 +115,10 @@ main{flex:1;overflow:auto;padding:16px}
 .grid.quick .item{border-color:var(--brass);background:#2a2716}
 .hhbar{margin:0 0 12px;padding:8px 12px;border-radius:6px;background:#3a2c12;color:#f6d9a0;font-weight:600}
 .pill.hh{color:var(--brass)}
+.clist{display:flex;flex-direction:column}
+.crow{display:flex;justify-content:space-between;align-items:center;gap:12px;text-align:left;background:none;border:0;border-bottom:1px solid var(--line);padding:10px 2px;color:var(--ink);width:100%}
+.crow:last-child{border-bottom:0}.crow:hover{background:var(--panel-2)}
+.bills .tot b.num{white-space:nowrap}
 .mini{border:1px solid #a89d85;background:none;color:var(--paper-ink);border-radius:999px;padding:2px 9px;font:600 11px var(--body);margin-left:4px}
 .hint{color:var(--muted);margin:0 0 10px;font-size:13px}
 .selrow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--line)}
@@ -189,7 +193,7 @@ tr.warn td:first-child{box-shadow:inset 3px 0 0 var(--warn)}
   .jump button{flex:0 0 auto}
   header h1{font-size:22px}
   nav{order:3;flex-basis:100%}
-  nav button{flex:1}
+  nav button{flex:1;padding:8px 4px;font-size:14px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 #printarea,#printdoc{display:none}
@@ -211,6 +215,7 @@ tr.warn td:first-child{box-shadow:inset 3px 0 0 var(--warn)}
   <h1 id="barname">My Bar</h1>
   <nav aria-label="Sections">
     <button data-a="nav" data-v="orders">Customers</button>
+    <button data-a="nav" data-v="clist">Customer list</button>
     <button data-a="nav" data-v="stock">Stock</button>
     <button data-a="nav" data-v="reports">Reports</button>
     <button data-a="nav" data-v="history" hidden>History</button>
@@ -964,6 +969,71 @@ async function openCustomer(r) {
   if (!bills) bills = Object.entries(S.days).filter(([id]) => id >= P.from && id <= P.to).flatMap(([id, d]) => (d.bills || []).filter(b => !b.void && custKey(b) === r.key).map(b => ({...b, day: id}))).sort((a, b) => b.t - a.t);
   if (ui.modal && ui.modal.kind === "cust" && ui.modal.r === r) { ui.modal.bills = bills; renderModal(); }
 }
+/* ---------- customer list: everyone who has had a bill, plus saved regulars, with full history ---------- */
+const ALL_FROM = "2000-01-01";
+function loadClist() {
+  const local = () => localCustomers(ALL_FROM, "9999-12-31");
+  ui.clist = {rows: local(), at: Date.now(), loading: !!(sb && user && online)};
+  if (!ui.clist.loading) return;
+  sb.rpc("bar_customers", {p_bar: user.bar, p_from: ALL_FROM, p_to: dayId()}).then(({data, error}) => {
+    ui.clist = {rows: error ? local() : data, at: Date.now()};
+    if (ui.view === "clist" && !ui.modal) render();
+  });
+}
+function clistRows() {
+  if (!ui.clist || (!ui.clist.loading && ui.clist.at < billsAt)) loadClist();
+  const m = {};
+  for (const r of ui.clist.rows || []) m[r.key] = {...r, spent: +r.spent, bills: +r.bills, visits: +r.visits};
+  for (const c of Object.values(S.custs || {})) { const k = "id:" + c.id; if (!m[k]) m[k] = {key: k, cid: c.id, name: c.name, bills: 0, visits: 0, spent: 0, avg: 0, last: "", fav: []}; }
+  let rows = Object.values(m).map(r => ({...r, owes: r.cid ? owedBy(r.cid) : 0}));
+  if (ui.clRegs) rows = rows.filter(r => r.cid && S.custs[r.cid]);
+  const q = tidy(ui.clq).toLowerCase();
+  if (q) rows = rows.filter(r => custName(r).toLowerCase().includes(q) || (r.cid && S.custs[r.cid] && (S.custs[r.cid].phone || "").includes(q)));
+  return rows.sort((a, b) => (b.owes > 0) - (a.owes > 0) || (b.last || "").localeCompare(a.last || "") || custName(a).localeCompare(custName(b)));
+}
+function clistCards() {
+  const rows = clistRows();
+  if (!rows.length) return `<p class="empty">${ui.clq ? "Nobody matches that search." : ui.clRegs ? "No regulars saved yet. The admin adds them under Setup → Regular customers." : "No customers yet. Customers appear here after their first bill."}</p>`;
+  return `<div class="clist">${rows.slice(0, 300).map(r => { const c = r.cid && S.custs[r.cid];
+      return `<button class="crow" data-a="chist" data-id="${esc(r.key)}"><span><b>${c ? "★ " : ""}${esc(custName(r))}</b>${c && c.phone ? ` <small style="color:var(--muted)">${esc(c.phone)}</small>` : ""}<br>
+        <small style="color:var(--muted)">${r.visits ? `${r.visits} visit${r.visits === 1 ? "" : "s"} · last ${keyLabel(r.last, "day")}` : "No bills yet"}</small></span>
+        <span style="text-align:right"><b class="num">${rm(r.spent)}</b><br>${r.owes ? `<span class="pill crit">owes ${rm(r.owes)}</span>` : `<small style="color:var(--muted)">spent</small>`}</span></button>`; }).join("")}</div><p class="hint" style="margin:8px 0 0">Tap a customer to see every bill, payment and Pay later. ★ = saved regular.${rows.length > 300 ? " Showing 300 of " + rows.length + ": search to find others." : ""}</p>`;
+}
+function viewClist() {
+  const ub = unpaidBills(), owed = ub.reduce((a, u) => a + u.bal, 0);
+  return `<div class="bar"><h2>Customer list</h2><span class="num" style="color:var(--muted)">${Object.keys(S.custs || {}).length} regular${Object.keys(S.custs || {}).length === 1 ? "" : "s"}${owed ? ` · <b style="color:var(--crit)">${rm(owed)} owed</b>` : ""}</span></div>
+    <div class="tools"><input id="f-cq" type="search" placeholder="Find by name or phone" aria-label="Find a customer" value="${esc(ui.clq || "")}" autocomplete="off">
+      <button class="ghost" data-a="clregs" aria-pressed="${!!ui.clRegs}">${ui.clRegs ? "Regulars only" : "Everyone"}</button>
+      ${owed ? `<button class="ghost" data-a="unpaid">Unpaid bills</button>` : ""}</div>
+    <div class="card" id="clist">${clistCards()}</div>${ui.clist && ui.clist.loading ? `<p class="hint">Loading older bills…</p>` : ""}`;
+}
+/* Every bill (all time) and every Pay later payment of one customer, newest first. */
+async function openHistory(key) {
+  const r = clistRows().find(x => x.key === key) || (ui.clist.rows || []).find(x => x.key === key); if (!r) return;
+  modal("chist", {r, bills: null});
+  let bills;
+  if (sb && user && online) { const {data, error} = await sb.rpc("bar_customer_bills", {p_bar: user.bar, p_from: ALL_FROM, p_to: dayId(), p_key: key}); if (!error) bills = data; }
+  if (!bills) bills = Object.entries(S.days).flatMap(([id, d]) => (d.bills || []).filter(b => !b.void && custKey(b) === key).map(b => ({...b, day: id}))).sort((a, b) => b.t - a.t);
+  if (ui.modal && ui.modal.kind === "chist" && ui.modal.r.key === key) { ui.modal.bills = bills; renderModal(); }
+}
+function custTimeline(r, bills) {
+  const pays = r.cid ? Object.entries(S.days).flatMap(([id, d]) => (d.repays || []).filter(x => x.cid === r.cid).map(x => ({...x, day: id}))) : [];
+  const paid = {}; for (const p of pays) paid[p.bill] = (paid[p.bill] || 0) + p.amt;
+  const ev = bills.map(b => { const ref = b.day + "/" + b.id, got = paid[ref] || 0; return {kind: "bill", t: b.t, day: b.day, b, got, bal: b.pay === "later" ? Math.max(0, b.total - got) : 0}; })
+    .concat(pays.map(p => ({kind: "pay", t: p.t, day: p.day, p})));
+  const later = bills.filter(b => b.pay === "later"), sum = (a, f) => a.reduce((x, y) => x + f(y), 0);
+  return {ev: ev.sort((a, b) => b.t - a.t), spent: sum(bills, b => b.total), later: sum(later, b => b.total), collected: sum(pays, p => p.amt), owes: r.cid ? owedBy(r.cid) : 0, visits: new Set(bills.map(b => b.day)).size};
+}
+const evStatus = e => e.b.pay !== "later" ? payName(e.b.pay) : e.bal <= 0 ? "Pay later · paid" : e.got ? `Pay later · paid ${rm(e.got)}, owes ${rm(e.bal)}` : `Pay later · owes ${rm(e.bal)}`;
+function custStatementHTML(r, T) {
+  const c = r.cid && S.custs[r.cid];
+  return `<h1>${esc(S.settings.name)}: ${esc(custName(r))}</h1><p class="muted">${c && c.phone ? esc(c.phone) + " · " : ""}All visits · printed ${new Date().toLocaleString("en-MY")}</p>
+  <table><tbody><tr><td>Spent</td><td class="r">${rm(T.spent)}</td></tr><tr><td>Visits · bills</td><td class="r">${T.visits} · ${T.ev.filter(e => e.kind === "bill").length}</td></tr>
+  ${T.later ? `<tr><td>Put on Pay later</td><td class="r">${rm(T.later)}</td></tr><tr><td>Paid back</td><td class="r">${rm(T.collected)}</td></tr>` : ""}<tr><td><b>Owes the bar now</b></td><td class="r"><b>${rm(T.owes)}</b></td></tr></tbody></table>
+  <table><thead><tr><th>When</th><th>What</th><th>How</th><th class="r">Amount</th></tr></thead><tbody>${T.ev.map(e => e.kind === "bill"
+    ? `<tr><td>${new Date(e.t).toLocaleString("en-MY")}</td><td>Bill ${esc(e.b.no || "")}: ${esc((e.b.lines || []).map(l => l.qty + " " + l.name).join(", "))}</td><td>${esc(evStatus(e))}</td><td class="r">${rm(e.b.total)}</td></tr>`
+    : `<tr><td>${new Date(e.t).toLocaleString("en-MY")}</td><td>Payment for bill ${esc(e.p.billNo || "")}</td><td>${esc(payName(e.p.pay))}</td><td class="r">−${rm(e.p.amt)}</td></tr>`).join("")}</tbody></table>`;
+}
 function repTotals(rows) {
   const t = {sales: 0, net: 0, bills: 0, voids: 0, cash: 0, card: 0, ewallet: 0, later: 0, rep: 0, rep_cash: 0, rep_card: 0, rep_ewallet: 0, profit: 0, cogs: 0, units: 0};
   for (const r of rows) for (const k in t) t[k] += +r[k] || 0;
@@ -1272,10 +1342,10 @@ function render() {
   const m = $("#main"), y = m.scrollTop, act = document.activeElement, aid = act && m.contains(act) ? act.id : "";
   const typed = (m.querySelector("#f-tab") || {}).value || "";
   if (ui.view === "history" && !isAdmin()) ui.view = "orders";
-  m.innerHTML = ui.view === "stock" ? viewStock() : ui.view === "reports" ? viewReports() : ui.view === "history" ? viewHistory() : viewOrders();
+  m.innerHTML = ui.view === "stock" ? viewStock() : ui.view === "reports" ? viewReports() : ui.view === "history" ? viewHistory() : ui.view === "clist" ? viewClist() : viewOrders();
   m.scrollTop = y;
   const inp = m.querySelector("#f-tab"); if (inp && typed) inp.value = typed;
-  if (aid === "f-tab" || aid === "f-q") { const el = m.querySelector("#" + aid); if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch (_) {} } }
+  if (aid === "f-tab" || aid === "f-q" || aid === "f-cq") { const el = m.querySelector("#" + aid); if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch (_) {} } }
   setSync();
 }
 
@@ -1492,6 +1562,24 @@ function renderModal() {
       <h3 style="font-size:18px;margin:14px 0 6px">Bills</h3>
       <div class="bills">${bills == null ? `<p class="hint">Loading…</p>` : bills.length ? bills.map(b => `<div style="padding:7px 0;border-bottom:1px solid var(--line)"><div class="tot"><span class="num">${keyLabel(b.day, "day")} ${hhmm(b.t)} · ${esc(b.no || "")}</span><b class="num">${rm(b.total)}</b></div><small style="color:var(--muted)">${esc((b.lines || []).map(l => l.qty + " " + l.name).join(", "))} · ${payName(b.pay)}</small></div>`).join("") : `<p class="hint">No bills found.</p>`}</div>
       <div class="acts"><button class="ghost" data-a="close">Close</button></div>`;
+  } else if (m.kind === "chist") {
+    const r = m.r, c = r.cid && S.custs[r.cid];
+    if (m.bills == null) h = `<h2>${c ? "★ " : ""}${esc(custName(r))}</h2><p class="hint">Loading every bill…</p><div class="acts"><button class="ghost" data-a="close">Close</button></div>`;
+    else {
+      const T = custTimeline(r, m.bills); m.T = T;
+      h = `<h2>${c ? "★ " : ""}${esc(custName(r))}</h2><p class="hint">${c && c.phone ? esc(c.phone) + " · " : ""}${c ? "Saved regular" : "Not a saved regular, so Pay later isn't available"} · all visits</p>
+        <div class="tot"><span>Spent</span><b class="num">${rm(T.spent)}</b></div>
+        <div class="tot"><span>Visits · bills</span><span class="num">${T.visits} · ${m.bills.length}</span></div>
+        ${T.later || T.collected ? `<div class="tot"><span>Put on Pay later</span><span class="num">${rm(T.later)}</span></div><div class="tot"><span>Paid back</span><span class="num">${rm(T.collected)}</span></div>` : ""}
+        <div class="tot"><span style="${T.owes ? "color:var(--crit)" : ""}">Owes the bar now</span>${T.owes ? `<button class="ghost" style="padding:2px 10px;color:var(--crit)" data-a="unpaid">${rm(T.owes)} · Collect</button>` : `<span class="num">${rm(0)}</span>`}</div>
+        <h3 style="font-size:18px;margin:14px 0 6px">History</h3>
+        <div class="bills">${T.ev.length ? T.ev.map(e => e.kind === "bill"
+          ? `<div style="padding:7px 0;border-bottom:1px solid var(--line)"><div class="tot"><span class="num">${keyLabel(e.day, "day")} ${hhmm(e.t)} · ${esc(e.b.no || "")}</span><b class="num">${rm(e.b.total)}</b></div>
+              <small style="color:var(--muted)">${esc((e.b.lines || []).map(l => l.qty + " " + l.name).join(", "))}</small><br>${e.b.pay === "later" ? `<span class="pill ${e.bal ? "crit" : "ok"}">${esc(evStatus(e))}</span>` : `<small>${esc(evStatus(e))}</small>`}</div>`
+          : `<div style="padding:7px 0;border-bottom:1px solid var(--line)"><div class="tot"><span class="num">${keyLabel(e.day, "day")} ${hhmm(e.t)} · ${esc(e.p.no || "")}</span><b class="num" style="color:var(--ok)">−${rm(e.p.amt)}</b></div>
+              <small style="color:var(--muted)">Payment received by ${esc(payName(e.p.pay))} for Pay later bill ${esc(e.p.billNo || "")}</small></div>`).join("") : `<p class="hint">No bills yet.</p>`}</div>
+        <div class="acts"><button class="ghost" data-a="chprint">Print statement</button><button class="ghost" data-a="close">Close</button></div>`;
+    }
   } else if (m.kind === "newpass") {
     h = `<h2>Choose a new password</h2><form data-f="newpass" class="f">
       ${field("f-rp1", "New password (at least 8 characters)", "", 'type="password" minlength="8" required autofocus autocomplete="new-password"', true)}
@@ -1584,7 +1672,7 @@ document.addEventListener("click", e => {
   if (a === "veil") { if (e.target === el) modal(null); return; }
   if (["item-new", "item-edit", "item-del", "restock", "void", "void-yes", "reopen", "bill-void", "mock-add", "mock-del", "member-del", "cust-del"].includes(a) && !isAdmin()) { toast(ADMIN_ONLY); return; }
   switch (a) {
-    case "nav": ui.view = el.dataset.v; try { localStorage.setItem("bar-view", ui.view); } catch (_) {} $("#main").scrollTop = 0; if (ui.view === "history") { ui.hist = null; loadHistory(); } if (ui.view === "reports") ui.rep = null; break;
+    case "nav": ui.view = el.dataset.v; try { localStorage.setItem("bar-view", ui.view); } catch (_) {} $("#main").scrollTop = 0; if (ui.view === "history") { ui.hist = null; loadHistory(); } if (ui.view === "reports") ui.rep = null; if (ui.view === "clist") ui.clist = null; break;
     case "tab": ui.tab = id; $("#main").scrollTop = 0; break;
     case "back": ui.tab = null; $("#main").scrollTop = 0; break;
     case "sort": ui.sort = id; break;
@@ -1670,6 +1758,9 @@ document.addEventListener("click", e => {
     }
     case "cshow": { const r = (ui.cust && ui.cust.rows || []).find(x => x.key === id); if (r) openCustomer(r); return; }
     case "cregs": ui.custRegs = !ui.custRegs; break;
+    case "chist": openHistory(id); return;
+    case "clregs": ui.clRegs = !ui.clRegs; break;
+    case "chprint": if (m && m.T) printDoc(custStatementHTML(m.r, m.T), "customer statement " + custName(m.r)); return;
     case "member-pass": {
       const x = (ui.members || []).find(z => z.user_id === id); if (!x) return;
       const pw = window.prompt("New password for " + x.email + " (at least 8 characters). Tell them the new password; they will be signed out everywhere.");
@@ -1709,6 +1800,7 @@ document.addEventListener("input", e => {
   if (id === "f-hemail") { ui.hist = {rows: [], done: false, email: e.target.value, type: (ui.hist || {}).type || ""}; loadHistory(); return; }
   if (id === "f-htype") { ui.hist = {rows: [], done: false, email: (ui.hist || {}).email || "", type: e.target.value}; loadHistory(); return; }
   if (id === "f-q") { ui.q = e.target.value; const c = $("#custs"); if (c) c.innerHTML = custCards(); }
+  else if (id === "f-cq") { ui.clq = e.target.value; const c = $("#clist"); if (c) c.innerHTML = clistCards(); }
   else if (id === "f-target" && m) m.target = e.target.value;
   else if (id === "f-newname" && m) m.newname = e.target.value;
   else if (id === "f-float" || id === "f-counted") updateDiff();
@@ -1816,7 +1908,7 @@ document.addEventListener("keydown", e => { if (e.key === "Escape" && ui.modal) 
 
 /* ---------- start ---------- */
 async function start() {
-  try { const v = localStorage.getItem("bar-view"); if (["orders", "stock", "reports", "history"].includes(v)) ui.view = v; } catch (_) {}
+  try { const v = localStorage.getItem("bar-view"); if (["orders", "clist", "stock", "reports", "history"].includes(v)) ui.view = v; } catch (_) {}
   render();
   let lastHH = false;
   setInterval(() => { const now = hhOn(S.settings); if (now !== lastHH) { lastHH = now; if (!ui.modal) render(); } }, 30000);
