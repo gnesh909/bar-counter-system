@@ -244,6 +244,9 @@ const toSen = v => Math.round((parseFloat(v) || 0) * 100);
 const hhmm = t => new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
 const PAY = {cash: "Cash", card: "Card", ewallet: "E-wallet / QR"};
 const CATS = ["Beer", "Spirits", "Wine", "Cocktails", "Soft drinks", "Food", "Snacks", "Games", "Other"];
+/* Cost per bottle (or unit). Each restock can be bought at a different price: the cost used for profit is the
+   weighted average of what is on hand and what was just bought. */
+const ucostOf = i => i.ucost ?? (i.cost || 0) * Math.max(1, i.pours || 1);
 const payName = k => PAY[k] || (k === "later" ? "Pay later" : k);
 
 /*PURE*/
@@ -1260,6 +1263,8 @@ function describe(h) {
     if (h.action === "create") return `Added menu item ${n} at ${rm(+a.price || 0)}, stock ${a.stock ?? 0}`;
     if (h.action === "delete") return `Removed menu item ${n}`;
     if (h.action === "stock") return `Stock of ${n}: ${b.stock} → ${a.stock}`;
+    const ra = a.restocks || [], rb = b.restocks || [];
+    if (ra.length && (!rb.length || ra[0].t !== rb[0].t)) { const r = ra[0]; return ref + `Restocked ${n}: +${+r.qty} at ${rm(r.cost)} each (${rm(Math.round(r.qty * r.cost))})${r.note ? ", " + r.note : ""}. Average cost ${fmtVal("ucost", b.ucost)} → ${fmtVal("ucost", a.ucost)}`; }
     return ref + `${n}: ` + (diff(["name", "cat", "price", "hh", "dbl", "cost", "ucost", "pours", "low", "stock", "fav", "nostock"]).join(", ") || "changed");
   }
   if (p.startsWith("tab/")) {
@@ -1459,7 +1464,7 @@ function renderModal() {
       ${field("f-hh", "Happy hour price (optional)", rmVal(i.hh), dec)}
       ${field("f-dbl", "Double price (optional)", rmVal(i.dbl), dec)}
       ${field("f-pours", "Pours per bottle (empty if sold whole)", p > 1 ? p : "", 'inputmode="numeric" type="number" step="1" min="1"')}
-      ${field("f-ucost", "Cost per bottle or unit (RM)", rmVal(i.ucost ?? (i.cost || 0) * p), dec)}
+      ${field("f-ucost", "Cost per bottle or unit (RM). Restocks keep this at the average price paid",  rmVal(i.ucost ?? (i.cost || 0) * p), dec)}
       ${field("f-stock", "In stock (bottles or units)", units(i.stock), 'inputmode="decimal" type="number" step="0.01"')}
       ${field("f-low", "Warn me at (bottles or units)", units(i.low ?? 5), dec)}
       ${check("f-fav", "Pin to the quick keys row", i.fav)}
@@ -1467,9 +1472,14 @@ function renderModal() {
       <div class="acts w"><button class="primary" type="submit">Save</button><button class="ghost" type="button" data-a="close">Cancel</button>${m.id ? `<button class="danger" type="button" data-a="item-del" data-id="${m.id}">Remove from menu</button>` : ""}</div></form>`;
   } else if (m.kind === "restock") {
     const i = item(m.id), p = pours(i);
-    h = `<h2>Restock ${esc(i.name)}</h2><p class="hint">On hand now: ${fmtStock(i)}${p > 1 ? " pours. Each bottle is " + p + " pours." : "."}</p><form data-f="restock" class="f">
-      ${field("f-qty", p > 1 ? "Bottles to add" : "Units to add", "", 'required autofocus inputmode="decimal" type="number" step="0.01"', true)}
-      <div class="acts w"><button class="primary" type="submit">Add to stock</button><button class="ghost" type="button" data-a="close">Cancel</button></div></form>`;
+    const unit = p > 1 ? "bottle" : "unit", last = (i.restocks || [])[0], hist = (i.restocks || []).slice(0, 12);
+    h = `<h2>Restock ${esc(i.name)}</h2><p class="hint">On hand now: ${fmtStock(i)}${p > 1 ? " pours. Each bottle is " + p + " pours." : "."} Average cost now ${rm(Math.round(ucostOf(i)))} per ${unit}.</p><form data-f="restock" class="f">
+      ${field("f-qty", p > 1 ? "Bottles to add" : "Units to add", "", 'required autofocus inputmode="decimal" type="number" step="0.01" min="0.01"')}
+      ${field("f-rcost", `Price paid per ${unit} this time (RM)`, rmVal(last ? last.cost : Math.round(ucostOf(i))), 'required inputmode="decimal" type="number" step="0.01" min="0"')}
+      ${field("f-rnote", "Supplier or note (optional)", "", "maxlength=40", true)}
+      <p class="live w" id="rcalc" style="grid-column:1/-1"></p>
+      <div class="acts w"><button class="primary" type="submit">Add to stock</button><button class="ghost" type="button" data-a="close">Cancel</button></div></form>
+      ${hist.length ? `<h3 style="font-size:18px;margin:14px 0 6px">Past restocks</h3><div class="bills">${hist.map(r => `<div class="tot" style="padding:5px 0;border-bottom:1px solid var(--line)"><span><span class="num">${new Date(r.t).toLocaleDateString("en-MY", {day: "numeric", month: "short", year: "2-digit"})}</span> · ${+r.qty} ${unit}${+r.qty === 1 ? "" : "s"} × ${rm(r.cost)}${r.note ? ` <small style="color:var(--muted)">${esc(r.note)}</small>` : ""}</span><b class="num">${rm(Math.round(r.qty * r.cost))}</b></div>`).join("")}</div>` : ""}`;
   } else if (m.kind === "tabname") {
     const t = curTab();
     h = `<h2>Rename customer</h2><form data-f="tabname" class="f">
@@ -1804,6 +1814,10 @@ document.addEventListener("input", e => {
   else if (id === "f-target" && m) m.target = e.target.value;
   else if (id === "f-newname" && m) m.newname = e.target.value;
   else if (id === "f-float" || id === "f-counted") updateDiff();
+  else if ((id === "f-qty" || id === "f-rcost") && m && m.kind === "restock") {
+    const it = item(m.id), p = pours(it), qty = parseFloat($("#f-qty").value) || 0, price = toSen($("#f-rcost").value), onHand = Math.max(0, it.stock || 0) / p;
+    $("#rcalc").textContent = qty > 0 ? `Total ${rm(Math.round(qty * price))}. New average cost ${rm(Math.round((onHand * ucostOf(it) + qty * price) / (onHand + qty)))} per ${p > 1 ? "bottle" : "unit"}.` : "";
+  }
   else if (id === "f-cash" && t && m) {
     const due = totals(pickLines(t, m.sel), S.settings, "cash").total, given = toSen(e.target.value);
     $("#change").textContent = !given ? "" : given < due ? rm(due - given) + " short" : "Change " + rm(given - due);
@@ -1882,7 +1896,13 @@ document.addEventListener("submit", e => {
     if (m.id) Object.assign(item(m.id), d); else S.menu.items.push({id: uid(), ...d});
     saveMenu();
   } else if (kind === "restock") {
-    const it = item(m.id); it.stock = (it.stock || 0) + Math.round((parseFloat(v("f-qty")) || 0) * pours(it)); saveMenu(); toast(it.name + ": " + fmtStock(it) + " in stock");
+    const it = item(m.id), p = pours(it), qty = parseFloat(v("f-qty")) || 0, price = toSen(v("f-rcost"));
+    if (qty <= 0) { toast("Enter how many you are adding."); return; }
+    const onHand = Math.max(0, it.stock || 0) / p, avg = onHand + qty > 0 ? (onHand * ucostOf(it) + qty * price) / (onHand + qty) : price;
+    it.ucost = Math.round(avg); it.cost = Math.round(avg / p);
+    it.stock = (it.stock || 0) + Math.round(qty * p);
+    it.restocks = [{t: Date.now(), qty, cost: price, note: tidy(v("f-rnote")), by: user ? user.email : ""}, ...(it.restocks || [])].slice(0, 50);
+    saveMenu(); toast(`${it.name}: ${fmtStock(it)} in stock · average cost ${rm(it.ucost)} per ${p > 1 ? "bottle" : "unit"}`);
   } else if (kind === "tabname") {
     if (m && m.rename && curTab()) { const t = curTab(), reg = findRegular(v("f-tab")); t.name = reg ? reg.name : tidy(v("f-tab")); if (reg) t.cid = reg.id; else delete t.cid; saveTabs(); } else { newTab(v("f-tab")); f.reset(); }
   } else if (kind === "close") {
