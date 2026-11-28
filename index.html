@@ -115,6 +115,9 @@ main{flex:1;overflow:auto;padding:16px}
 .grid.quick .item{border-color:var(--brass);background:#2a2716}
 .hhbar{margin:0 0 12px;padding:8px 12px;border-radius:6px;background:#3a2c12;color:#f6d9a0;font-weight:600}
 .pill.hh{color:var(--brass)}
+.ldisc{color:var(--ok);font-size:13px}
+.dchips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.dchips button{padding:5px 10px}
+.drow{border-top:1px solid var(--line);padding:10px 0}
 .clist{display:flex;flex-direction:column}
 .crow{display:flex;justify-content:space-between;align-items:center;gap:12px;text-align:left;background:none;border:0;border-bottom:1px solid var(--line);padding:10px 2px;color:var(--ink);width:100%}
 .crow:last-child{border-bottom:0}.crow:hover{background:var(--panel-2)}
@@ -250,24 +253,31 @@ const ucostOf = i => i.ucost ?? (i.cost || 0) * Math.max(1, i.pours || 1);
 const payName = k => PAY[k] || (k === "later" ? "Pay later" : k);
 
 /*PURE*/
-function totals(lines, set, method) {
-  const sub = lines.reduce((a, l) => a + l.price * l.qty, 0);
+/* Discounts: a line can carry ld = {k: "pct"|"amt", v, lbl, why}; a tab or bill can carry a whole-bill discount
+   of the same shape. Line discounts come off first, then the whole-bill discount, then service charge and SST. */
+const lineDisc = l => !l.ld ? 0 : Math.min(l.price * l.qty, Math.max(0, l.ld.k === "pct" ? Math.round(l.price * l.qty * l.ld.v / 100) : l.ld.v));
+const discLbl = d => d.lbl || (d.k === "pct" ? d.v + "% off" : rm(d.v) + " off");
+function totals(lines, set, method, disc) {
+  const gross = lines.reduce((a, l) => a + l.price * l.qty, 0), ldisc = lines.reduce((a, l) => a + lineDisc(l), 0), base = gross - ldisc;
+  const bdisc = !disc ? 0 : Math.min(base, Math.max(0, disc.k === "pct" ? Math.round(base * disc.v / 100) : disc.v));
+  const sub = base - bdisc;
   const svc = Math.round(sub * (set.svc || 0) / 100);
   const tax = Math.round((sub + svc) * (set.tax || 0) / 100);
   const raw = sub + svc + tax;
   const round = method === "cash" && set.round5 ? Math.round(raw / 5) * 5 - raw : 0;
-  return {sub, svc, tax, round, total: raw + round};
+  return {gross, ldisc, bdisc, disc: ldisc + bdisc, sub, svc, tax, round, total: raw + round};
 }
+const tabTotals = (tab, sel, method) => totals(pickLines(tab, sel), S.settings, method, tab.disc);
 function summarise(bills) {
-  const r = {sales: 0, net: 0, profit: 0, count: 0, voids: 0, units: 0, items: {}, ids: {}, pay: {cash: 0, card: 0, ewallet: 0, later: 0}};
+  const r = {sales: 0, net: 0, profit: 0, count: 0, voids: 0, units: 0, items: {}, ids: {}, pay: {cash: 0, card: 0, ewallet: 0, later: 0}, disc: 0};
   for (const b of bills) {
     if (b.void) { r.voids++; continue; }
-    r.count++; r.sales += b.total; r.net += b.sub;
+    r.count++; r.sales += b.total; r.net += b.sub; r.disc += b.disc || 0; r.profit -= b.disc || 0;
     r.pay[b.pay] = (r.pay[b.pay] || 0) + b.total;
     for (const l of b.lines) {
       r.profit += (l.price - (l.cost || 0)) * l.qty; r.units += l.qty;
       const it = r.items[l.name] || (r.items[l.name] = {qty: 0, amt: 0});
-      it.qty += l.qty; it.amt += l.price * l.qty;
+      it.qty += l.qty; it.amt += l.price * l.qty - (l.dsc || 0);
       r.ids[l.id] = (r.ids[l.id] || 0) + l.qty;
     }
   }
@@ -693,7 +703,11 @@ function pickLines(tab, sel) {
   return tab.lines.filter(l => sel[lkey(l)] > 0).map(l => ({...l, qty: Math.min(l.qty, sel[lkey(l)])}));
 }
 function takeLines(tab, sel) {
-  for (const l of tab.lines) l.qty -= Math.min(l.qty, sel[lkey(l)] || 0);
+  for (const l of tab.lines) {
+    const n = Math.min(l.qty, sel[lkey(l)] || 0);
+    if (n && l.ld && l.ld.k === "amt") { l.ld.v -= Math.min(l.ld.v, l.price * n); if (l.ld.v <= 0) delete l.ld; }
+    l.qty -= n;
+  }
   tab.lines = tab.lines.filter(l => l.qty > 0);
   if (!tab.lines.length) { delete S.tabs.tabs[tab.id]; if (ui.tab === tab.id) ui.tab = null; }
 }
@@ -702,7 +716,7 @@ function moveLines(sel, targetId, newName) {
   const moving = clone(pickLines(src, sel)); if (!moving.length) return null;
   const dst = targetId ? S.tabs.tabs[targetId] : makeTab(newName); if (!dst) return null;
   for (const l of moving) {
-    const d = dst.lines.find(x => lkey(x) === lkey(l) && x.price === l.price);
+    const d = !l.ld && dst.lines.find(x => lkey(x) === lkey(l) && x.price === l.price && !x.ld);
     if (d) d.qty += l.qty; else dst.lines.push(l);
   }
   takeLines(src, sel); saveTabs();
@@ -712,8 +726,12 @@ function closeBill(method, tendered, sel) {
   const tab = curTab(); if (!tab) return null;
   const lines = clone(pickLines(tab, sel)); if (!lines.length) return null;
   const id = dayId(), day = S.days[id] || (S.days[id] = {bills: []});
-  const t = totals(lines, S.settings, method);
+  const t = totals(lines, S.settings, method, tab.disc);
+  for (const l of lines) { const d = lineDisc(l); if (d) l.dsc = d; else delete l.ld; }
   const bill = {id: uid(), no: id.slice(5).replace("-", "") + "-" + pad(day.bills.length + 1) + DEV, t: Date.now(), tab: tab.name, lines, ...t, pay: method};
+  if (!t.disc) { delete bill.gross; delete bill.ldisc; delete bill.bdisc; delete bill.disc; }
+  if (t.bdisc) bill.dnote = clone(tab.disc);
+  if (sel && t.bdisc && tab.disc.k === "amt") { tab.disc.v -= t.bdisc; if (tab.disc.v <= 0) delete tab.disc; }
   if (tab.cid) bill.cid = tab.cid;
   if (method === "cash" && tendered) { bill.tendered = tendered; bill.change = tendered - t.total; }
   day.bills.push(bill);
@@ -724,20 +742,23 @@ function closeBill(method, tendered, sel) {
 function reopenBill(dayKey, billId) {
   const b = ((S.days[dayKey] || {}).bills || []).find(x => x.id === billId); if (!b || b.void) return;
   b.void = true; b.reopened = true;
-  const t = makeTab(b.tab); t.lines = clone(b.lines).map(l => ({...l, key: lkey(l)}));
+  const t = makeTab(b.tab); t.lines = clone(b.lines).map(l => { const x = {...l, key: lkey(l)}; delete x.dsc; return x; });
+  if (b.dnote) t.disc = clone(b.dnote); if (b.cid) t.cid = b.cid;
   ui.tab = t.id; ui.view = "orders";
   saveDay(dayKey); saveTabs();
 }
 function receiptText(b) {
   const w = 34, row = (a, c) => a + " ".repeat(Math.max(1, w - a.length - c.length)) + c;
   const out = [S.settings.name.toUpperCase(), (b.open ? "Bill so far  " : "Bill " + b.no + "  ") + new Date(b.t).toLocaleString(), b.tab, "-".repeat(w)];
-  for (const l of b.lines) out.push(row((l.qty + " x " + l.name).slice(0, w - 11), rm(l.price * l.qty)));
+  for (const l of b.lines) { out.push(row((l.qty + " x " + l.name).slice(0, w - 11), rm(l.price * l.qty))); const d = l.dsc ?? lineDisc(l); if (d) out.push(row(("  less " + discLbl(l.ld || {})).slice(0, w - 12), "-" + rm(d))); }
+  if (b.bdisc) out.push("-".repeat(w), row("Items", rm(b.gross - (b.ldisc || 0))), row(("Discount " + discLbl(b.dnote || b.discNow || {})).slice(0, w - 12), "-" + rm(b.bdisc)));
   out.push("-".repeat(w), row("Subtotal", rm(b.sub)));
   if (b.svc) out.push(row("Service charge", rm(b.svc)));
   if (b.tax) out.push(row("SST", rm(b.tax)));
   if (b.round) out.push(row("Rounding", rm(b.round)));
   out.push(row("TOTAL", rm(b.total)));
   if (b.open) out.push("", "Not yet paid"); else if (b.pay === "later") out.push("", "NOT PAID: pay later", "Owed by " + b.tab); else out.push(row("Paid by", payName(b.pay)));
+  if (b.disc) out.push(row("You saved", rm(b.disc)));
   if (b.tendered) out.push(row("Cash given", rm(b.tendered)), row("Change", rm(b.change)));
   if (b.reopened) out.push("*** REOPENED ***"); else if (b.void) out.push("*** VOIDED ***");
   return out.join("\n");
@@ -746,7 +767,7 @@ function closingText(id, c) {
   const w = 34, row = (a, b) => a + " ".repeat(Math.max(1, w - a.length - b.length)) + b;
   const r = summarise((S.days[id] || {}).bills || []);
   return [S.settings.name.toUpperCase(), "Day closing " + id, "Printed " + new Date().toLocaleString(), "-".repeat(w),
-    row("Bills closed", String(r.count)), row("Voided or reopened", String(r.voids)), row("TOTAL takings", rm(r.sales)), "-".repeat(w),
+    row("Bills closed", String(r.count)), row("Voided or reopened", String(r.voids)), row("TOTAL takings", rm(r.sales)), ...(r.disc ? [row("Discounts given", rm(r.disc))] : []), "-".repeat(w),
     row("Cash", rm(r.pay.cash)), row("Card", rm(r.pay.card)), row("E-wallet / QR", rm(r.pay.ewallet || 0)),
     ...(r.pay.later ? [row("Pay later (unpaid)", rm(r.pay.later))] : []),
     ...(c.rep ? [row("Unpaid bills collected", rm(c.rep)), row("  of which cash", rm(c.repCash || 0))] : []),
@@ -794,7 +815,7 @@ function menuGrid() {
 function custCards() {
   const q = ui.q.trim().toLowerCase();
   let tabs = Object.values(S.tabs.tabs).filter(x => !q || x.name.toLowerCase().includes(q));
-  const amt = x => totals(x.lines, S.settings).total;
+  const amt = x => tabTotals(x).total;
   tabs.sort(ui.sort === "name" ? (a, b) => a.name.localeCompare(b.name) : ui.sort === "amount" ? (a, b) => amt(b) - amt(a) : (a, b) => a.opened - b.opened);
   if (!tabs.length) return `<p class="empty">${q ? "No customer matches that name." : "No customers yet. Type a name above and press Add customer."}</p>`;
   return tabs.map(x => { const n = x.lines.reduce((a, l) => a + l.qty, 0);
@@ -804,7 +825,7 @@ function custCards() {
 }
 function viewCustomers() {
   const tabs = Object.values(S.tabs.tabs);
-  const open = tabs.reduce((a, x) => a + totals(x.lines, S.settings).total, 0);
+  const open = tabs.reduce((a, x) => a + tabTotals(x).total, 0);
   return `<form data-f="tabname" class="addc">
       <label for="f-tab">New customer</label>
       <input id="f-tab" name="f-tab" required maxlength="30" autocomplete="off" list="regulars" placeholder="Customer name or table">
@@ -821,7 +842,7 @@ function viewCustomers() {
 function viewOrders() {
   const tab = curTab();
   if (!tab) return viewCustomers();
-  const t = totals(tab.lines, S.settings);
+  const t = tabTotals(tab);
   const count = tab.lines.reduce((a, l) => a + l.qty, 0), has = tab.lines.length ? "" : "disabled";
   return `<div class="bar"><button class="ghost" data-a="back">← All customers</button><h2>${esc(tab.name)}</h2></div>
 <section class="orders">
@@ -832,14 +853,18 @@ function viewOrders() {
       ${tab.lines.length ? tab.lines.map(l => { const k = esc(lkey(l)), it = item(l.id);
         return `<div class="line"><span>${esc(l.name)}</span><span class="num">${(l.price * l.qty / 100).toFixed(2)}</span>
         <span class="q"><button data-a="dec" data-id="${k}" aria-label="One fewer ${esc(l.name)}">−</button><span class="num">${l.qty}</span><button data-a="inc" data-id="${k}" aria-label="One more ${esc(l.name)}">+</button> @ ${(l.price / 100).toFixed(2)}
-        ${it && it.dbl ? `<button class="mini" data-a="dbl" data-id="${k}">${l.units === 2 ? "Make single" : "Make double"}</button>` : ""}</span></div>`; }).join("") : `<p class="meta">Tap a drink or food item to add it.</p>`}
+        ${it && it.dbl ? `<button class="mini" data-a="dbl" data-id="${k}">${l.units === 2 ? "Make single" : "Make double"}</button>` : ""}</span>
+        ${lineDisc(l) ? `<span class="ldisc">${esc(discLbl(l.ld))}</span><span class="num ldisc">−${(lineDisc(l) / 100).toFixed(2)}</span>` : ""}</div>`; }).join("") : `<p class="meta">Tap a drink or food item to add it.</p>`}
       <hr>
+      ${t.disc ? `<div class="tot"><span>Items</span><span class="num">${rm(t.gross)}</span></div>
+        ${t.ldisc ? `<div class="tot ldisc"><span>Item discounts</span><span class="num">−${rm(t.ldisc)}</span></div>` : ""}
+        ${t.bdisc ? `<div class="tot ldisc"><span>Bill discount ${esc(discLbl(tab.disc))}</span><span class="num">−${rm(t.bdisc)}</span></div>` : ""}` : ""}
       <div class="tot"><span>Subtotal</span><span class="num">${rm(t.sub)}</span></div>
       ${S.settings.svc ? `<div class="tot"><span>Service ${S.settings.svc}%</span><span class="num">${rm(t.svc)}</span></div>` : ""}
       ${S.settings.tax ? `<div class="tot"><span>SST ${S.settings.tax}%</span><span class="num">${rm(t.tax)}</span></div>` : ""}
       <div class="tot big"><span>Total</span><span class="num">${rm(t.total)}</span></div>
       <div class="acts"><button class="primary" data-a="pay" ${has}>Take payment</button></div>
-      <div class="acts"><button class="plain" data-a="split" ${has}>Split or move</button><button class="plain" data-a="print-open" ${has}>Print bill</button></div>
+      <div class="acts"><button class="plain" data-a="disc" ${has}>Discount</button><button class="plain" data-a="split" ${has}>Split or move</button><button class="plain" data-a="print-open" ${has}>Print bill</button></div>
       <div class="acts"><button class="plain" data-a="rename">Rename</button>${isAdmin() ? `<button class="plain" data-a="void">Remove customer</button>` : ""}</div>
   </aside>
   <div class="jump"><span><b>${esc(tab.name)}</b> · ${count} item${count === 1 ? "" : "s"} · <span class="num">${rm(t.total)}</span></span><button class="ghost" data-a="jump">View bill</button></div>
@@ -899,10 +924,10 @@ function localReport(from, to, group) {
       const k = group === "month" ? id.slice(0, 7) : id;
       const r = rows[k] || (rows[k] = {k, sales: 0, net: 0, bills: 0, voids: 0, cash: 0, card: 0, ewallet: 0, profit: 0, cogs: 0, units: 0});
       if (b.void) { r.voids++; continue; }
-      r.sales += b.total; r.net += b.sub || 0; r.bills++; r[b.pay] = (r[b.pay] || 0) + b.total;
+      r.sales += b.total; r.net += b.sub || 0; r.bills++; r[b.pay] = (r[b.pay] || 0) + b.total; r.disc = (r.disc || 0) + (b.disc || 0); r.profit -= b.disc || 0;
       for (const l of b.lines) {
         const pr = (l.price - (l.cost || 0)) * l.qty; r.profit += pr; r.cogs += (l.cost || 0) * l.qty; r.units += l.qty;
-        const it = items[l.name] || (items[l.name] = {name: l.name, qty: 0, amt: 0, profit: 0}); it.qty += l.qty; it.amt += l.price * l.qty; it.profit += pr;
+        const it = items[l.name] || (items[l.name] = {name: l.name, qty: 0, amt: 0, profit: 0}); it.qty += l.qty; it.amt += l.price * l.qty - (l.dsc || 0); it.profit += pr - (l.dsc || 0);
       }
     }
   }
@@ -1038,7 +1063,7 @@ function custStatementHTML(r, T) {
     : `<tr><td>${new Date(e.t).toLocaleString("en-MY")}</td><td>Payment for bill ${esc(e.p.billNo || "")}</td><td>${esc(payName(e.p.pay))}</td><td class="r">−${rm(e.p.amt)}</td></tr>`).join("")}</tbody></table>`;
 }
 function repTotals(rows) {
-  const t = {sales: 0, net: 0, bills: 0, voids: 0, cash: 0, card: 0, ewallet: 0, later: 0, rep: 0, rep_cash: 0, rep_card: 0, rep_ewallet: 0, profit: 0, cogs: 0, units: 0};
+  const t = {sales: 0, net: 0, disc: 0, bills: 0, voids: 0, cash: 0, card: 0, ewallet: 0, later: 0, rep: 0, rep_cash: 0, rep_card: 0, rep_ewallet: 0, profit: 0, cogs: 0, units: 0};
   for (const r of rows) for (const k in t) t[k] += +r[k] || 0;
   return t;
 }
@@ -1066,7 +1091,7 @@ function viewReports() {
     <div class="tile"><span>Margin on items</span><strong class="num">${margin}%</strong></div>
     <div class="tile"><span>Bills closed</span><strong class="num">${T.bills}</strong></div>
     <div class="tile"><span>Average bill</span><strong class="num">${rm(T.bills ? Math.round(T.sales / T.bills) : 0)}</strong></div>
-    <div class="tile"><span>Voided</span><strong class="num">${T.voids}</strong></div>
+    <div class="tile"><span>${T.disc ? "Discounts given" : "Voided"}</span><strong class="num">${T.disc ? rm(T.disc) : T.voids}</strong></div>
   </div>
   ${isDay ? `<div class="closebar"><span>${c ? `Day closed at ${hhmm(c.t)}. Cash ${c.diff === 0 ? "balanced" : (c.diff < 0 ? "short by " : "over by ") + rm(Math.abs(c.diff))}.` : isToday ? `Business day ${today} is still open.` : "This day was not closed."}</span>
     ${isToday ? `<button class="primary" style="flex:none" data-a="closeday">${c ? "Redo day closing" : "Close the day"}</button>` : ""}</div>` : ""}
@@ -1095,7 +1120,7 @@ function reportHTML() {
   <h1 style="font-size:20px;margin:0">${esc(S.settings.name)}</h1>
   <p style="margin:2px 0 12px;color:#555">${P.title} · ${esc(P.label)} · printed ${new Date().toLocaleString("en-MY")}</p>
   <table style="border-collapse:collapse;width:100%;font-size:14px">
-    ${row(["Takings", rm(T.sales)])}${row(["Net sales (before service charge and SST)", rm(T.net)])}${row(["Cost of items sold", rm(T.cogs)])}
+    ${row(["Takings", rm(T.sales)])}${T.disc ? row(["Discounts given", "−" + rm(T.disc)]) : ""}${row(["Net sales (after discounts, before service charge and SST)", rm(T.net)])}${row(["Cost of items sold", rm(T.cogs)])}
     ${row(["<b>Gross profit</b>", "<b>" + rm(T.profit) + "</b>"])}${row(["Margin on items", (T.net ? Math.round(T.profit / T.net * 100) : 0) + "%"])}
     ${row(["Bills closed", T.bills])}${row(["Voided bills", T.voids])}${row(["Cash", rm(T.cash)])}${row(["Card", rm(T.card)])}${row(["E-wallet / QR", rm(T.ewallet)])}
     ${T.later ? row(["Pay later (unpaid)", rm(T.later)]) : ""}${T.rep ? row(["Unpaid bills collected", rm(T.rep)]) : ""}${unpaidBills().length ? row(["Owed to the bar now", rm(unpaidBills().reduce((a, u) => a + u.bal, 0))]) : ""}
@@ -1114,7 +1139,7 @@ function reportHTML() {
 function reportText() {
   const P = period(), R = ui.rep ? ui.rep.data : localReport(P.from, P.to, P.group), T = repTotals(R.rows), w = 34;
   const line = (a, b) => a + " ".repeat(Math.max(1, w - a.length - String(b).length)) + b;
-  const out = [S.settings.name.toUpperCase(), P.title, P.label, "-".repeat(w), line("Takings", rm(T.sales)), line("Gross profit", rm(T.profit)), line("Bills closed", T.bills), line("Voided", T.voids),
+  const out = [S.settings.name.toUpperCase(), P.title, P.label, "-".repeat(w), line("Takings", rm(T.sales)), line("Gross profit", rm(T.profit)), line("Bills closed", T.bills), line("Voided", T.voids), ...(T.disc ? [line("Discounts given", rm(T.disc))] : []),
     line("Cash", rm(T.cash)), line("Card", rm(T.card)), line("E-wallet / QR", rm(T.ewallet))];
   if (T.later) out.push(line("Pay later (unpaid)", rm(T.later)));
   if (T.rep) out.push(line("Unpaid bills collected", rm(T.rep)));
@@ -1275,10 +1300,15 @@ function describe(h) {
     const qb = q(b.lines), qa = q(a.lines), ch = [];
     for (const k of new Set([...Object.keys(qb), ...Object.keys(qa)])) { const d = (qa[k] || 0) - (qb[k] || 0); if (d) ch.push((d > 0 ? "+" : "−") + Math.abs(d) + " " + k); }
     if (a.name && b.name && a.name !== b.name) ch.unshift(`renamed from ${b.name}`);
+    if (JSON.stringify(a.disc || null) !== JSON.stringify(b.disc || null)) ch.push(a.disc ? `bill discount ${discLbl(a.disc)}${a.disc.why ? " (" + a.disc.why + ")" : ""}` : "bill discount removed");
+    const ldm = ls => Object.fromEntries((ls || []).filter(l => l.ld).map(l => [l.n ?? l.name, l.ld]));
+    const lb = ldm(b.lines), la = ldm(a.lines);
+    for (const k of new Set([...Object.keys(lb), ...Object.keys(la)])) if (JSON.stringify(lb[k] || null) !== JSON.stringify(la[k] || null)) ch.push(la[k] ? `discount ${discLbl(la[k])} on ${k}${la[k].why ? " (" + la[k].why + ")" : ""}` : `discount removed from ${k}`);
     return `${n}: ${ch.join(", ") || "updated"}`;
   }
   if (p.startsWith("bill/")) {
-    if (h.action === "create") return ref + (a.pay === "later" ? `Put bill ${a.no || ""} for ★ ${a.tab || ""} on Pay later: ${rm(+a.total || 0)}` : `Bill ${a.no || ""} for ${a.tab || ""}: ${rm(+a.total || 0)} by ${payName(a.pay)}`);
+    const dn = +a.disc ? ` (discount ${rm(+a.disc)}${a.dnote && a.dnote.why ? ": " + a.dnote.why : ""})` : "";
+    if (h.action === "create") return ref + (a.pay === "later" ? `Put bill ${a.no || ""} for ★ ${a.tab || ""} on Pay later: ${rm(+a.total || 0)}` : `Bill ${a.no || ""} for ${a.tab || ""}: ${rm(+a.total || 0)} by ${payName(a.pay)}`) + dn;
     if (h.action === "delete") return `Deleted bill ${b.no || ""}`;
     if (a.void && !b.void) return ref + `${a.reopened ? "Reopened" : "Voided"} bill ${a.no || ""} for ${a.tab || ""} (${rm(+a.total || 0)})`;
     return ref + `Changed bill ${a.no || b.no || ""}`;
@@ -1496,16 +1526,33 @@ function renderModal() {
       <div class="acts" style="margin:0 0 8px"><button class="ghost" data-a="sel-all">Select all</button><button class="ghost" data-a="sel-none">Clear</button></div>
       ${t.lines.map(l => { const k = esc(lkey(l)), n = sel[lkey(l)] || 0;
         return `<div class="selrow"><span>${esc(l.name)} <small>${(l.price / 100).toFixed(2)}</small></span><span class="q"><button data-a="sel-dec" data-id="${k}" aria-label="Fewer">−</button><b class="num">${n}</b><span class="num">/ ${l.qty}</span><button data-a="sel-inc" data-id="${k}" aria-label="More">+</button></span></div>`; }).join("")}
-      <p class="seltot">Selected: <b class="num">${rm(totals(picked, S.settings).total)}</b></p>
+      <p class="seltot">Selected: <b class="num">${rm(totals(picked, S.settings, null, t.disc).total)}</b></p>
       <div class="acts"><button class="primary" data-a="split-pay" ${picked.length ? "" : "disabled"}>Take payment for selected</button></div>
       <div class="f" style="margin-top:14px"><label class="w" for="f-target">Move selected to<select id="f-target">
         <option value="">A new customer</option>${others.map(x => `<option value="${x.id}" ${m.target === x.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
         ${field("f-newname", "New customer name", m.newname || "", 'maxlength=30 placeholder="Only for a new customer"', true)}</div>
       <div class="acts"><button class="ghost" data-a="split-move" ${picked.length ? "" : "disabled"}>Move selected</button><button class="ghost" data-a="close">Done</button></div>`;
+  } else if (m.kind === "disc") {
+    const t = curTab(); if (!t) { ui.modal = null; box.innerHTML = ""; return; }
+    const tt = tabTotals(t), pctChips = [5, 10, 15, 20, 50];
+    const editor = (key, cur) => `<div class="f" style="margin-top:6px"><label for="f-dv">Amount<input id="f-dv" inputmode="decimal" type="number" step="0.01" min="0" value="${cur ? (cur.k === "pct" ? cur.v : (cur.v / 100).toFixed(2)) : ""}"></label>
+      <label for="f-dk">Type<select id="f-dk"><option value="pct" ${!cur || cur.k === "pct" ? "selected" : ""}>% off</option><option value="amt" ${cur && cur.k === "amt" ? "selected" : ""}>RM off</option></select></label>
+      <div class="acts w"><button class="primary" data-a="d-apply" data-id="${esc(key)}">Apply</button><button class="ghost" data-a="d-cancel">Cancel</button></div></div>`;
+    h = `<h2>Discount · ${esc(t.name)}</h2><p class="hint">Every discount is saved on the bill and in the change history with the login that gave it.</p>
+      <div class="f">${field("f-dwhy", "Reason (optional)", m.why || "", 'maxlength=40 placeholder="e.g. regular, birthday, promo, staff"', true)}</div>
+      <div class="drow"><div class="tot"><b>Whole bill</b><span class="num">${t.disc ? `<span class="ldisc">${esc(discLbl(t.disc))} · −${rm(tt.bdisc)}</span>` : "none"}</span></div>
+        ${m.edit === "@bill" ? editor("@bill", t.disc) : `<div class="dchips">${pctChips.map(v => `<button class="ghost" data-a="d-quick" data-id="@bill~pct~${v}">${v}%</button>`).join("")}<button class="ghost" data-a="d-edit" data-id="@bill">Other…</button>${t.disc ? `<button class="ghost" data-a="d-clear" data-id="@bill">Remove</button>` : ""}</div>`}</div>
+      <h3 style="font-size:18px;margin:12px 0 0">Single items</h3>
+      ${t.lines.map(l => { const k = lkey(l), d = lineDisc(l);
+        return `<div class="drow"><div class="tot"><span>${l.qty} × ${esc(l.name)} <small style="color:var(--muted)">${rm(l.price * l.qty)}</small></span><span class="num">${d ? `<span class="ldisc">${esc(discLbl(l.ld))} · −${rm(d)}</span>` : ""}</span></div>
+          ${m.edit === k ? editor(k, l.ld) : `<div class="dchips"><button class="ghost" data-a="d-quick" data-id="${esc(k)}~free1~">1 free</button>${l.qty > 1 ? `<button class="ghost" data-a="d-quick" data-id="${esc(k)}~pct~100">All free</button>` : ""}${[10, 20, 50].map(v => `<button class="ghost" data-a="d-quick" data-id="${esc(k)}~pct~${v}">${v}%</button>`).join("")}<button class="ghost" data-a="d-edit" data-id="${esc(k)}">Other…</button>${l.ld ? `<button class="ghost" data-a="d-clear" data-id="${esc(k)}">Remove</button>` : ""}</div>`}</div>`; }).join("")}
+      <div class="drow">${tt.disc ? `<div class="tot"><span>Total discount</span><b class="num ldisc">−${rm(tt.disc)}</b></div>` : ""}<div class="tot big"><span>New total</span><b class="num">${rm(tt.total)}</b></div></div>
+      <div class="acts"><button class="primary" data-a="d-done">${m.back === "pay" ? "Back to payment" : "Done"}</button></div>`;
   } else if (m.kind === "pay") {
     const t = curTab(); if (!t) { ui.modal = null; box.innerHTML = ""; return; }
-    const tt = totals(pickLines(t, m.sel), S.settings, m.method);
+    const tt = tabTotals(t, m.sel, m.method);
     h = `<h2>Take payment · ${esc(t.name)}</h2>${m.sel ? `<p class="hint">Selected items only. The rest stays on the bill.</p>` : ""}<div class="due num">${rm(tt.total)}</div>
+      ${tt.disc ? `<small style="color:var(--ok)">Includes ${rm(tt.disc)} discount</small><br>` : ""}<button class="ghost" style="padding:4px 10px;margin:4px 0" data-a="disc" data-id="pay">${tt.disc ? "Change discount" : "Add discount"}</button><br>
       ${tt.round ? `<small style="color:var(--muted)">Includes ${rm(tt.round)} cash rounding to 5 sen</small>` : ""}
       <div class="methods" style="grid-template-columns:repeat(2,1fr)">${Object.entries(PAY).concat([["later", "Pay later"]]).map(([k, l]) => `<button data-a="method" data-id="${k}" aria-pressed="${m.method === k}">${l}</button>`).join("")}</div>
       ${m.method === "later" ? (t.cid ? `<p class="hint">This goes on <b>★ ${esc(t.name)}</b>'s unpaid bills${owedBy(t.cid) ? ` (already owes ${rm(owedBy(t.cid))})` : ""}. Collect it later from Customers → Unpaid bills.</p>`
@@ -1555,6 +1602,7 @@ function renderModal() {
       <div class="tot"><span>E-wallet / QR</span><span class="num">${rm(r.pay.ewallet || 0)}</span></div>
       ${r.pay.later ? `<div class="tot"><span>Pay later (not in the drawer)</span><span class="num">${rm(r.pay.later)}</span></div>` : ""}
       ${dayRepays(id).length ? `<div class="tot"><span>Unpaid bills collected (cash ${rm(dayRepays(id).filter(x => x.pay === "cash").reduce((a, x) => a + x.amt, 0))})</span><span class="num">${rm(dayRepays(id).reduce((a, x) => a + x.amt, 0))}</span></div>` : ""}
+      ${r.disc ? `<div class="tot"><span>Discounts given</span><span class="num">${rm(r.disc)}</span></div>` : ""}
       <div class="tot"><span>Bills closed · voided or reopened</span><span class="num">${r.count} · ${r.voids}</span></div>
       <form data-f="close" class="f" style="margin-top:12px" data-cash="${r.pay.cash + dayRepays(id).filter(x => x.pay === "cash").reduce((a, x) => a + x.amt, 0)}">
         ${field("f-float", "Opening float (RM)", c.float != null ? (c.float / 100).toFixed(2) : "", dec)}
@@ -1715,13 +1763,34 @@ document.addEventListener("click", e => {
         if (!c) { toast("Choose which regular this bill belongs to."); return; }
         t.cid = c.id; t.name = c.name; saveTabs();
       }
-      const due = totals(pickLines(t, m.sel), S.settings, m.method).total;
+      const due = tabTotals(t, m.sel, m.method).total;
       const given = m.method === "cash" ? toSen(($("#f-cash") || {}).value) : 0;
       if (given && given < due) { $("#change").textContent = "That is " + rm(due - given) + " short."; return; }
       const res = closeBill(m.method, given, m.sel);
       render(); return res ? modal("bill", {day: res.day, id: res.bill.id, fresh: true}) : modal(null);
     }
     case "split": return modal("split", {sel: {}});
+    case "disc": return modal("disc", {back: id === "pay" ? "pay" : "", sel: id === "pay" && m ? m.sel : null, method: m && m.method, why: ""});
+    case "d-edit": m.why = ($("#f-dwhy") || {}).value || m.why; m.edit = id; return renderModal();
+    case "d-cancel": m.why = ($("#f-dwhy") || {}).value || m.why; m.edit = null; return renderModal();
+    case "d-quick": case "d-apply": case "d-clear": {
+      const t = curTab(); if (!t) return modal(null);
+      const why = tidy(($("#f-dwhy") || {}).value || ""); m.why = why;
+      let key = id, d = null;
+      if (a === "d-quick") { const [k, kind, v] = id.split("~"); key = k;
+        if (kind === "free1") { const l = t.lines.find(x => lkey(x) === key); if (l) d = {k: "amt", v: l.price, lbl: "1 free"}; }
+        else d = {k: "pct", v: +v, lbl: +v === 100 ? "All free" : v + "% off"}; }
+      if (a === "d-apply") { const v = parseFloat(($("#f-dv") || {}).value), k = ($("#f-dk") || {}).value;
+        if (!(v > 0)) { toast("Enter the discount amount."); return; }
+        if (k === "pct" && v > 100) { toast("A discount can't be more than 100%."); return; }
+        d = k === "pct" ? {k, v: Math.round(v * 100) / 100} : {k, v: toSen(String(v))}; }
+      if (d && why) d.why = why;
+      if (key === "@bill") { if (d) t.disc = d; else delete t.disc; }
+      else { const l = t.lines.find(x => lkey(x) === key); if (!l) return renderModal();
+        if (d) { if (!l.ld && !String(l.key || "").includes("|x")) l.key = lkey(l) + "|x" + uid().slice(-4); l.ld = d; } else delete l.ld; }
+      m.edit = null; saveTabs(); render(); return renderModal();
+    }
+    case "d-done": return m.back === "pay" ? modal("pay", {method: m.method || "cash", sel: m.sel}) : modal(null);
     case "sel-inc": case "sel-dec": {
       const t = curTab(), l = t && t.lines.find(x => lkey(x) === id); if (!l) return;
       m.sel[id] = Math.max(0, Math.min(l.qty, (m.sel[id] || 0) + (a === "sel-inc" ? 1 : -1))); return renderModal();
@@ -1748,7 +1817,7 @@ document.addEventListener("click", e => {
     case "closeday": return modal("close", {});
     case "copy": { const txt = $("#receipt").textContent; (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(() => toast("Receipt copied"), () => toast("Copy is blocked here. Select the text instead.")); return; }
     case "print": { const b = ((S.days[m.day] || {}).bills || []).find(x => x.id === m.id); if (b) printText(receiptText(b), "bill-" + b.no); return; }
-    case "print-open": { const t = curTab(); if (t && t.lines.length) printText(receiptText({open: true, t: Date.now(), tab: t.name, lines: t.lines, ...totals(t.lines, S.settings)}), "bill-" + t.name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 30)); return; }
+    case "print-open": { const t = curTab(); if (t && t.lines.length) printText(receiptText({open: true, t: Date.now(), tab: t.name, lines: t.lines, discNow: t.disc, ...tabTotals(t)}), "bill-" + t.name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 30)); return; }
     case "settings": if (!user) return; if (isAdmin() && sb) { ui.members = null; ui.backups = null; loadMembers(); loadBackups(); } return modal("settings", {});
     case "backup-open": openBackup(id); return;
     case "rmode": ui.rmode = id; ui.rep = null; break;
@@ -1819,10 +1888,10 @@ document.addEventListener("input", e => {
     $("#rcalc").textContent = qty > 0 ? `Total ${rm(Math.round(qty * price))}. New average cost ${rm(Math.round((onHand * ucostOf(it) + qty * price) / (onHand + qty)))} per ${p > 1 ? "bottle" : "unit"}.` : "";
   }
   else if (id === "f-cash" && t && m) {
-    const due = totals(pickLines(t, m.sel), S.settings, "cash").total, given = toSen(e.target.value);
+    const due = tabTotals(t, m.sel, "cash").total, given = toSen(e.target.value);
     $("#change").textContent = !given ? "" : given < due ? rm(due - given) + " short" : "Change " + rm(given - due);
   } else if (id === "f-people" && t && m) {
-    const n = parseInt(e.target.value, 10), due = totals(pickLines(t, m.sel), S.settings, m.method).total;
+    const n = parseInt(e.target.value, 10), due = tabTotals(t, m.sel, m.method).total;
     $("#each").textContent = n >= 2 ? "Each person pays " + rm(Math.ceil(due / n)) + "." : "";
   }
 });
